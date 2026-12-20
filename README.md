@@ -1,5 +1,7 @@
 # AI Cost Optimization & Governance Gateway
 
+[Deploy frontend and backend to Render](https://render.com/deploy?repo=https://github.com/Sunil1532/AI_Gateway) ? [Setup guide](RENDER.md)
+
 [Phase 3 dashboard setup and verification](PHASE3.md) ? React console at http://127.0.0.1:5173
 
 See [Phase 2 backend](PHASE2.md) for the current provider, authentication, cache and management APIs. The original design and benchmark sections below are historical.

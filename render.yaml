@@ -1,0 +1,38 @@
+services:
+  - type: web
+    name: relay-ai-gateway
+    runtime: node
+    region: singapore
+    plan: free
+    autoDeployTrigger: off
+    buildCommand: npm ci --omit=dev && npm --prefix frontend ci --include=dev && npm --prefix frontend run build
+    startCommand: node src/server.js
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_VERSION
+        value: "24"
+      - key: NODE_ENV
+        value: production
+      - key: GATEWAY_HOST
+        value: 0.0.0.0
+      - key: SERVE_DASHBOARD
+        value: "true"
+      - key: MONGO_URI
+        sync: false
+      - key: ADMIN_SECRET
+        sync: false
+      - key: JWT_SECRET
+        generateValue: true
+      - key: ENCRYPTION_KEY
+        sync: false
+      - key: REDIS_URL
+        fromService:
+          type: keyvalue
+          name: relay-cache
+          property: connectionString
+  - type: keyvalue
+    name: relay-cache
+    region: singapore
+    plan: free
+    ipAllowList: []
+    maxmemoryPolicy: noeviction

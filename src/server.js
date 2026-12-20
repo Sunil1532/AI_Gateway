@@ -20,13 +20,19 @@ app.use(
 );
 app.use(express.json());
 const dashboard = require('./routes/dashboard');
-app.use('/me/reports', session.member, dashboard.reports);
-app.use(session.router);
-app.use('/v1', chatRoutes);
-app.use('/admin', session.admin, require('./middleware/validate').admin, adminRoutes);
-app.get('/health', (req, res) => {
+const api = express.Router();
+api.use('/me/reports', session.member, dashboard.reports);
+api.use(session.router);
+api.use('/v1', chatRoutes);
+api.use('/admin', session.admin, require('./middleware/validate').admin, adminRoutes);
+api.get('/health', (req, res) => {
   res.json({ status: 'ok', redis: isAvailable() ? 'up' : 'down' });
 });
+if (process.env.SERVE_DASHBOARD === 'true') {
+  app.use('/api', api);
+  require('./dashboardHost').hostDashboard(app);
+}
+app.use(api);
 app.use(require('./middleware/errorHandler'));
 
 async function start(uri = process.env.MONGO_URI, port = config.port) {

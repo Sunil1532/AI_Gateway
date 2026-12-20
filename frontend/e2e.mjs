@@ -53,7 +53,8 @@ try {
     0,
   );
   process.env.GATEWAY_URL = 'http://127.0.0.1:' + gateway.server.address().port;
-  web = await preview({ preview: { host: '127.0.0.1', port: 5187, strictPort: true } });
+  const combined = process.env.SERVE_DASHBOARD === 'true';
+  if (!combined) web = await preview({ preview: { host: '127.0.0.1', port: 5187, strictPort: true } });
   browser = await chromium.launch({
     channel: process.env.BROWSER_CHANNEL || 'msedge',
     headless: true,
@@ -66,7 +67,14 @@ try {
   const nav = (name) => page.getByRole('link', { name, exact: true }).click();
   const fill = (label, value) => page.getByLabel(label, { exact: true }).fill(value);
   const see = (text) => page.getByText(text, { exact: true }).first().waitFor();
-  await page.goto('http://127.0.0.1:5187/login');
+  const origin = combined ? process.env.GATEWAY_URL : 'http://127.0.0.1:5187';
+  if (combined) {
+    for (const path of ['/health', '/api/health', '/models', '/logs']) {
+      assert.equal((await fetch(origin + path)).status, 200);
+    }
+    assert.equal((await fetch(origin + '/api/missing')).status, 404);
+  }
+  await page.goto(origin + '/login');
   await see('Admin secret');
   if (process.env.UI_CAPTURE) await page.screenshot({ path: 'dist/login.png' });
   await fill('Admin secret', process.env.ADMIN_SECRET);
