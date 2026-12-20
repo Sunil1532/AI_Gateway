@@ -9,14 +9,23 @@ const virtualKeySchema = new mongoose.Schema(
     keyPrefix: { type: String, required: true },
 
     budgetLimitMicros: { type: Number, required: true },
+    reservedMicros: { type: Number, default: 0 },
+    pendingUsage: { type: [mongoose.Schema.Types.Mixed], select: false, default: undefined },
+    holds: { type: [mongoose.Schema.Types.Mixed], select: false, default: undefined },
     spentMicros: { type: Number, default: 0 },
     tokensUsed: { type: Number, default: 0 },
 
     period: { type: String, enum: ['daily', 'monthly', 'lifetime'], default: 'monthly' },
     periodStart: { type: Date, default: Date.now },
-       providerApiKeyEncrypted: { type: String },
+    providerApiKeyEncrypted: { type: String },
     providerKeyLabel: { type: String },
 
+    credentialVersion: { type: Number, default: 0 },
+    allowedModels: [String],
+    expiresAt: Date,
+    tokensPerMinute: Number,
+    maxConcurrent: Number,
+    semanticCache: Boolean,
     requestsPerMinute: { type: Number, default: 60 },
 
     status: {
@@ -27,7 +36,7 @@ const virtualKeySchema = new mongoose.Schema(
     },
     lastUsedAt: { type: Date },
   },
-  { timestamps: true }
+  { timestamps: true },
 );
 
 module.exports = mongoose.model('VirtualKey', virtualKeySchema);

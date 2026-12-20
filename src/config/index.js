@@ -25,8 +25,4 @@ const config = {
   },
 };
 
-if (!config.provider.apiKey) {
-  throw new Error('GEMINI_API_KEY is missing from .env');
-  
-}
 module.exports = config;

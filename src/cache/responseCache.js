@@ -4,18 +4,22 @@ const config = require('../config/index');
 
 function isCacheable(body) {
   const temp = body.temperature;
-  return temp === undefined || temp === 0;
+  return !body.tools && !body.functions && (temp === undefined || temp === 0);
 }
 
-function buildKey(body) {
-  const material = JSON.stringify({
-    model: body.model,
-    messages: body.messages,
-    max_tokens: body.max_tokens ?? null,
+function buildKey(body, tenant) {
+  if (!tenant) throw new Error('Missing tenant');
+  const material = JSON.stringify([config.provider.baseUrl, body], (_, value) => {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return value;
+    return Object.fromEntries(
+      Object.keys(value)
+        .sort()
+        .map((k) => [k, value[k]]),
+    );
   });
 
   const hash = crypto.createHash('sha256').update(material).digest('hex');
-  return `cache:${hash}`;
+  return `cache:v2:${tenant}:${hash}`;
 }
 
 async function get(key) {
@@ -40,4 +44,37 @@ async function set(key, value) {
   }
 }
 
-module.exports = { isCacheable, buildKey, get, set };
+const { setTimeout: delay } = require('node:timers/promises');
+async function acquire(key, signal) {
+  const owner = crypto.randomUUID();
+  const lock = 'lock:' + key;
+  const deadline = Date.now() + 65000;
+  while (isAvailable()) {
+    signal.throwIfAborted();
+    const hit = await get(key);
+    if (hit) return { hit };
+    try {
+      if (await redis.set(lock, owner, 'PX', 75000, 'NX')) {
+        // A writer may have finished between GET and SET.
+        return {
+          hit: await get(key),
+          release: () =>
+            redis
+              .eval(
+                "if redis.call('get',KEYS[1]) == ARGV[1] then return redis.call('del',KEYS[1]) end return 0",
+                1,
+                lock,
+                owner,
+              )
+              .catch(() => {}),
+        };
+      }
+    } catch {
+      return {};
+    }
+    if (Date.now() > deadline) throw Object.assign(new Error('Cache busy'), { status: 503 });
+    await delay(80 + Math.random() * 100, undefined, { signal });
+  }
+  return {};
+}
+module.exports = { isCacheable, buildKey, get, set, acquire };

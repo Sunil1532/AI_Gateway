@@ -1,44 +1,56 @@
-const fs = require('fs');
-const path = require('path');
-const crypto = require('crypto');
 const { redis, isAvailable } = require('../redis/client');
-
-const script = fs.readFileSync(path.join(__dirname, '../redis/rateLimit.lua'), 'utf8');
-
-redis.defineCommand('slidingWindow', { numberOfKeys: 1, lua: script });
-
-const WINDOW_MS = 60_000;
-
+const lua = require('fs').readFileSync(require.resolve('../redis/rateLimit.lua'), 'utf8');
+redis.defineCommand('admit', { numberOfKeys: 3, lua });
 async function rateLimit(req, res, next) {
-  if (!isAvailable()) return next();
-
-  const key = `ratelimit:${req.virtualKey._id}`;
-  const limit = req.virtualKey.requestsPerMinute || 60;
-  const now = Date.now();
-  const member = `${now}-${crypto.randomBytes(4).toString('hex')}`;
-
+  const k = req.virtualKey,
+    b = req.body;
+  const strict = k.tokensPerMinute || k.maxConcurrent;
+  const offline = () => (strict ? res.status(503).json({ error: 'Limits unavailable' }) : next());
+  if (!isAvailable()) return offline();
+  const prefix = 'limit:{' + k.id + '}',
+    id = crypto.randomUUID();
+  const estimate =
+    Buffer.byteLength(JSON.stringify(b)) +
+    32 * b.messages.length +
+    64 +
+    (b.max_completion_tokens ?? b.max_tokens ?? 4096);
+  req.estimatedTokens = estimate;
+  const rpm = k.requestsPerMinute || 60;
   try {
-    const [allowed, count] = await redis.slidingWindow(
-      key, now, WINDOW_MS, limit, member
+    const [reason, count] = await redis.admit(
+      prefix,
+      prefix + ':tokens',
+      prefix + ':active',
+      Date.now(),
+      id,
+      rpm,
+      k.tokensPerMinute || 0,
+      k.maxConcurrent || 0,
+      estimate,
     );
-
-    res.setHeader('X-RateLimit-Limit', limit);
-    res.setHeader('X-RateLimit-Remaining', Math.max(limit - count, 0));
-
-    if (!allowed) {
-      res.setHeader('Retry-After', Math.ceil(WINDOW_MS / 1000));
-      return res.status(429).json({
-        error: 'Rate limit exceeded',
-        limit,
-        windowSeconds: WINDOW_MS / 1000,
-      });
-    }
-
-    next();
-  } catch (err) {
-    console.warn('Rate limit check failed, allowing request:', err.message);
-    next();
+    res.set({
+      'X-RateLimit-Limit': String(rpm),
+      'X-RateLimit-Remaining': String(Math.max(0, rpm - count)),
+    });
+    if (reason !== 'ok')
+      return res
+        .set('Retry-After', '60')
+        .status(429)
+        .json({ error: 'Rate limit exceeded', reason, limit: rpm, windowSeconds: 60 });
+    req.releaseLimit = () =>
+      redis
+        .eval(
+          "redis.call('zrem',KEYS[1],ARGV[1]); if redis.call('hexists',KEYS[2],ARGV[1])==1 then redis.call('hset',KEYS[2],ARGV[1],ARGV[2]) end return 1",
+          2,
+          prefix + ':active',
+          prefix + ':tokens',
+          id,
+          req.billedTokens ?? 0,
+        )
+        .catch(() => {});
+  } catch {
+    return offline();
   }
+  next();
 }
-
 module.exports = { rateLimit };

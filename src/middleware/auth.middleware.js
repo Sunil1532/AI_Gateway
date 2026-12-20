@@ -19,7 +19,7 @@ async function authenticate(req, res, next) {
   try {
     const record = await VirtualKey.findOne({ keyHash: hashKey(key) });
 
-    if (!record) {
+    if (!record || (record.expiresAt && record.expiresAt <= new Date())) {
       return res.status(401).json({ error: 'Invalid API key' });
     }
 

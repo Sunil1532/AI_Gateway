@@ -10,6 +10,12 @@ const usageLogSchema = new mongoose.Schema(
     },
     userId: { type: mongoose.Schema.Types.ObjectId, ref: 'User', index: true },
 
+    eventId: { type: String, unique: true, sparse: true },
+    estimated: Boolean,
+    semanticHit: Boolean,
+    provider: String,
+    upstreamModel: String,
+    gatewayRequestId: String,
     requestId: { type: String },
 
     requestedModel: { type: String, required: true },
@@ -27,7 +33,7 @@ const usageLogSchema = new mongoose.Schema(
 
     latencyMs: { type: Number },
   },
-  { timestamps: true }
+  { timestamps: true },
 );
 
 usageLogSchema.index({ virtualKeyId: 1, createdAt: -1 });

@@ -1,34 +1,71 @@
-require('./redis/client');
-const config = require('./config/index');
+const config = require('./config');
 const express = require('express');
 const mongoose = require('mongoose');
 const chatRoutes = require('./routes/chat.routes');
 const adminRoutes = require('./routes/admin.routes');
-const { isAvailable } = require('./redis/client');
-const usageWorker = require('./queue/usageWorker');
-const { adminAuth } = require('./middleware/adminAuth.middleware');
+const { redis, isAvailable } = require('./redis/client');
+const { run } = require('./queue/usageWorker');
+const { runLegacy } = require('./queue/legacy');
+const session = require('./middleware/session');
 
 const app = express();
-
+app.use(require('./middleware/metrics').observe);
+app.use(
+  require('cors')({
+    origin: (process.env.DASHBOARD_ORIGINS || 'http://localhost:5173,http://127.0.0.1:5173')
+      .split(',')
+      .map((s) => s.trim()),
+    exposedHeaders: ['X-Request-ID', 'X-Cache'],
+  }),
+);
 app.use(express.json());
-
+const dashboard = require('./routes/dashboard');
+app.use('/me/reports', session.member, dashboard.reports);
+app.use(session.router);
 app.use('/v1', chatRoutes);
-app.use('/admin',adminAuth, adminRoutes);
-
+app.use('/admin', session.admin, require('./middleware/validate').admin, adminRoutes);
 app.get('/health', (req, res) => {
   res.json({ status: 'ok', redis: isAvailable() ? 'up' : 'down' });
 });
+app.use(require('./middleware/errorHandler'));
 
-mongoose
-  .connect(process.env.MONGO_URI)
-  .then(() => {
-    usageWorker.run();
+async function start(uri = process.env.MONGO_URI, port = config.port) {
+  await mongoose.connect(uri, { serverSelectionTimeoutMS: 5000 });
+  const topology = await mongoose.connection.db.admin().command({ hello: 1 });
+  if (!topology.setName && topology.msg !== 'isdbgrid') throw Error('MongoDB replica set required');
+  await Promise.all(Object.values(mongoose.models).map((model) => model.createIndexes()));
+  const workers = new AbortController();
+  const tasks = [run(workers.signal), runLegacy(workers.signal)];
+  const server = app.listen(port,process.env.GATEWAY_HOST);
+  await require('node:events').once(server, 'listening');
+  let stopping;
+  async function shutdown() {
+    const timer = setTimeout(() => server.closeAllConnections(), 15000);
+    await new Promise((resolve) => server.close(resolve));
+    clearTimeout(timer);
+    await Promise.allSettled([...chatRoutes.active]);
+    workers.abort();
+    await Promise.allSettled(tasks);
+    redis.disconnect();
+    await mongoose.disconnect();
+  }
+  return { server, stop: () => (stopping ??= shutdown()) };
+}
 
-    app.listen(config.port, () => {
-      console.log(`Gateway listening on port ${config.port}`);
+if (require.main === module) {
+  start()
+    .then(({ stop }) => {
+      console.log('Gateway listening on port', config.port);
+      for (const signal of ['SIGINT', 'SIGTERM'])
+        process.once(signal, () => {
+          const deadline = setTimeout(() => process.exit(1), 30000);
+          deadline.unref();
+          stop().catch(() => process.exit(1));
+        });
+    })
+    .catch((err) => {
+      console.error('Startup failed. Check MongoDB replica set and indexes.', err.name);
+      process.exit(1);
     });
-  })
-  .catch((err) => {
-    console.error('Mongo connection failed:', err);
-    process.exit(1);
-  });
+}
+module.exports = { app, start };

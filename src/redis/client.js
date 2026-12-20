@@ -4,6 +4,7 @@ const config = require('../config/index');
 let available = false;
 
 const redis = new Redis(config.redis.url, {
+  commandTimeout: 2500,
   maxRetriesPerRequest: 1,
   enableOfflineQueue: false,
   retryStrategy: (times) => Math.min(times * 200, 5000),

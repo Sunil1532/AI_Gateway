@@ -1,180 +1,221 @@
-const { callGemini } = require('../providers/geminiProvider');
+const { relay, write } = require('../utils/sse');
+const { providerSignal } = require('../providers/geminiProvider');
 const { calculateCost } = require('../utils/cost');
 const { trimMessages } = require('../utils/trim');
 const { chooseModel } = require('../routes/modelRouter');
-const { enqueue } = require('../queue/usageQueue');
+const { reserve, settle } = require('../middleware/budget.middleware');
 const cache = require('../cache/responseCache');
+const { randomUUID } = require('node:crypto');
 
 async function chatCompletions(req, res) {
-  const startedAt = Date.now();
+  const start = Date.now();
+  const key = req.virtualKey;
   const controller = new AbortController();
-  let finished = false;
-
+  if (res.destroyed) controller.abort();
   res.on('close', () => {
-    if (!finished) controller.abort();
+    if (!res.writableEnded) controller.abort();
   });
-
-  // Order matters: trim first (routing reads the trimmed text and the cache
-  // key hashes it), then route (the resolved model is part of the cache key),
-  // then build the cache key.
-  const trimmedMessages = trimMessages(req.body.messages);
-  const workingBody = { ...req.body, messages: trimmedMessages };
-
-  const routed = chooseModel(workingBody);
-  const outgoingBody = { ...workingBody, model: routed.model };
-
-  const requestedModel = req.body.model;
-
-  const cacheable = cache.isCacheable(outgoingBody);
-  const cacheKey = cacheable ? cache.buildKey(outgoingBody) : null;
-
+  const body = { ...req.body, messages: trimMessages(req.body.messages) };
+  const requestedModel = body.model;
+  const requested = req.entry;
+  const proposed = requested.createdAt ? null : chooseModel(body);
+  const entry = req.catalog.find((m) => m.name === proposed?.model) || requested;
+  const routed = { downgraded: entry !== requested };
+  body.model = entry.name;
+  const targets = entry.deployments;
+  const rates = {
+    inputPerMillion: Math.max(...targets.map((d) => d.inputPerMillion)),
+    outputPerMillion: Math.max(...targets.map((d) => d.outputPerMillion)),
+  };
+  const baseline = requested.deployments[0];
+  let selected, json;
+  delete body.model_override;
+  let semantic;
+  const scope = {
+    ...body,
+    version: targets.map((d) => d.id),
+    credential: key.credentialVersion || 0,
+  };
+  const cacheKey = cache.isCacheable(body) && cache.buildKey(scope, key.id);
+  let lease,
+    hold,
+    hit,
+    accepted = false,
+    complete = false;
+  let usage,
+    requestId,
+    content = '',
+    finish;
+  function headers(status) {
+    res.set({
+      'Content-Type': 'text/event-stream',
+      'Cache-Control': 'no-cache',
+      'X-Cache': status,
+      'X-Model-Routed': routed.downgraded ? 'downgraded' : 'as-requested',
+    });
+    res.flushHeaders();
+  }
   try {
-    if (cacheKey) {
-      const hit = await cache.get(cacheKey);
-
-      if (hit) {
-        res.setHeader('Content-Type', 'text/event-stream');
-        res.setHeader('Cache-Control', 'no-cache');
-        res.setHeader('Connection', 'keep-alive');
-        res.setHeader('X-Cache', 'HIT');
-        res.setHeader('X-Model-Routed', routed.downgraded ? 'downgraded' : 'as-requested');
-        res.flushHeaders();
-
-        const chunk = {
-          id: `cached-${Date.now()}`,
-          object: 'chat.completion.chunk',
-          created: Math.floor(Date.now() / 1000),
-          model: hit.model,
-          choices: [
-            {
-              index: 0,
-              delta: { role: 'assistant', content: hit.content },
-              finish_reason: 'stop',
-            },
-          ],
-        };
-
-        res.write(`data: ${JSON.stringify(chunk)}\n\n`);
-        res.write('data: [DONE]\n\n');
-
-        finished = true;
-        res.end();
-
-        // Baseline is always what the client asked for, never what we routed to.
-        const baseline = calculateCost(requestedModel, hit.usage);
-
-        // Fire and forget: the user already has their answer.
-        enqueue({
-          virtualKeyId: req.virtualKey._id,
-          userId: req.virtualKey.userId,
-          requestedModel,
-          resolvedModel: hit.model,
-          promptTokens: 0,
-          completionTokens: 0,
-          totalTokens: 0,
-          costMicros: 0,
-          baselineCostMicros: baseline.costMicros,
-          cacheHit: true,
-          streamCompleted: true,
-          latencyMs: Date.now() - startedAt,
+    lease = cacheKey && (await cache.acquire(cacheKey, controller.signal));
+    hit = lease?.hit;
+    if (!hit && lease?.release) {
+      semantic = await require('../cache/semantic').lookup(scope, key, controller.signal);
+      hit = semantic?.hit;
+    }
+    if (hit) {
+      res.set('X-Cache-Type', semantic ? 'semantic' : 'exact');
+      await settle(key._id, null, {
+        eventId: randomUUID(),
+        virtualKeyId: key._id,
+        userId: key.userId,
+        requestedModel,
+        resolvedModel: body.model,
+        costMicros: 0,
+        totalTokens: 0,
+        baselineCostMicros: calculateCost(requestedModel, hit.usage, baseline).costMicros,
+        gatewayRequestId: req.id,
+        semanticHit: !!semantic,
+        cacheHit: true,
+        streamCompleted: true,
+        latencyMs: Date.now() - start,
+      });
+      if (body.stream === false) {
+        res.set('X-Model-Routed', routed.downgraded ? 'downgraded' : 'as-requested');
+        res.set('X-Cache', 'HIT');
+        return res.json(hit.json);
+      }
+      headers('HIT');
+      const chunk = {
+        id: 'cached-' + Date.now(),
+        object: 'chat.completion.chunk',
+        created: Math.floor(Date.now() / 1000),
+        model: body.model,
+        choices: [
+          { index: 0, delta: { role: 'assistant', content: hit.content }, finish_reason: 'stop' },
+        ],
+      };
+      await write(
+        res,
+        'data: ' + JSON.stringify(chunk) + '\n\ndata: [DONE]\n\n',
+        controller.signal,
+      );
+      complete = true;
+    } else {
+      hold = await reserve(key, body, rates);
+      if (!hold)
+        return res.status(429).json({
+          error: 'Budget exceeded',
+          spent: key.spentMicros / 1e6,
+          limit: key.budgetLimitMicros / 1e6,
         });
-
-        return;
+      controller.signal.throwIfAborted();
+      const signal = providerSignal(controller.signal);
+      const {
+        response: upstream,
+        d,
+        adapter,
+      } = await require('../providers/openaiCompatible').dispatch(
+        targets,
+        body,
+        signal,
+        req.providerApiKey,
+      );
+      selected = d;
+      req.provider = d.provider;
+      if (!upstream.ok) {
+        await upstream.body?.cancel();
+        return res.status(upstream.status).json({ error: 'Provider rejected request' });
+      }
+      accepted = true;
+      if (body.stream === false) {
+        json = await upstream.json();
+        usage = adapter.usage(json);
+        if (!json.choices?.[0]?.message) throw Error('Invalid completion');
+        if (typeof json.id === 'string') requestId = json.id.slice(0, 256);
+        content = json.choices[0].message.content;
+        finish = json.choices[0].finish_reason;
+        complete = true;
+      } else {
+        headers('MISS');
+        let malformed = false;
+        await relay(upstream.body, res, signal, (payload) => {
+          if (payload.trim() === '[DONE]') {
+            complete = !malformed;
+            return;
+          }
+          let parsed;
+          try {
+            parsed = JSON.parse(payload);
+          } catch {
+            malformed = true;
+            return;
+          }
+          if (!parsed || parsed.error) {
+            malformed = true;
+            return;
+          }
+          usage = adapter.usage(parsed) || usage;
+          if (typeof parsed.id === 'string') requestId = parsed.id.slice(0, 256);
+          const choice = parsed.choices?.[0];
+          if (cacheKey && typeof choice?.delta?.content === 'string')
+            content += choice.delta.content;
+          finish = choice?.finish_reason || finish;
+        });
       }
     }
-
-const upstream = await callGemini(outgoingBody, controller.signal, req.providerApiKey);
-
-    if (!upstream.ok) {
-      const detail = await upstream.text();
-      return res.status(upstream.status).json({ error: detail });
+  } catch (err) {
+    if (!controller.signal.aborted) {
+      if (err.name === 'TimeoutError') throw Object.assign(new Error('Timeout'), { status: 504 });
+      if (hold && !err.status) throw Object.assign(new Error('Provider failure'), { status: 502 });
+      throw err;
     }
-
-    res.setHeader('Content-Type', 'text/event-stream');
-    res.setHeader('Cache-Control', 'no-cache');
-    res.setHeader('Connection', 'keep-alive');
-    res.setHeader('X-Cache', 'MISS');
-    res.setHeader('X-Model-Routed', routed.downgraded ? 'downgraded' : 'as-requested');
-    res.flushHeaders();
-
-    const decoder = new TextDecoder();
-    let buffer = '';
-    let usage = null;
-    let modelUsed = null;
-    let requestId = null;
-    let content = '';
-    let finishReason = null;
-
-    for await (const chunk of upstream.body) {
-      res.write(chunk);
-
-      buffer += decoder.decode(chunk, { stream: true });
-      const parts = buffer.split('\n\n');
-      buffer = parts.pop();
-
-      for (const part of parts) {
-        const line = part.trim();
-        if (!line.startsWith('data:')) continue;
-
-        const payload = line.slice(5).trim();
-        if (payload === '[DONE]') continue;
-
-        try {
-          const parsed = JSON.parse(payload);
-          if (parsed.usage) usage = parsed.usage;
-          if (parsed.model) modelUsed = parsed.model;
-          if (parsed.id) requestId = parsed.id;
-
-          const delta = parsed.choices?.[0]?.delta?.content;
-          if (delta) content += delta;
-
-          const finish = parsed.choices?.[0]?.finish_reason;
-          if (finish) finishReason = finish;
-        } catch {
-          // partial or malformed JSON, ignore
+  } finally {
+    try {
+      if (hold) {
+        const actual = calculateCost(body.model, usage, selected);
+        const estimated = accepted && !actual.totalTokens;
+        req.billedTokens = estimated ? req.estimatedTokens : actual.totalTokens;
+        const costMicros = estimated ? hold.amount : actual.costMicros;
+        const record = accepted
+          ? {
+              eventId: hold.id,
+              virtualKeyId: key._id,
+              userId: key.userId,
+              requestId,
+              provider: selected.provider,
+              upstreamModel: selected.model,
+              gatewayRequestId: req.id,
+              requestedModel,
+              resolvedModel: body.model,
+              estimated,
+              promptTokens: actual.promptTokens,
+              completionTokens: actual.completionTokens,
+              totalTokens: actual.totalTokens,
+              costMicros,
+              baselineCostMicros: estimated
+                ? costMicros
+                : calculateCost(requestedModel, usage, baseline).costMicros,
+              cacheHit: false,
+              streamCompleted: complete && !estimated,
+              latencyMs: Date.now() - start,
+            }
+          : null;
+        await settle(key._id, hold, record);
+        if (cacheKey && complete && !estimated && finish === 'stop' && content) {
+          await cache.set(cacheKey, { content, usage, model: body.model, json });
+          await semantic?.save(cacheKey);
         }
       }
-    }
-
-    finished = true;
-    res.end();
-
-    const resolvedModel = modelUsed || routed.model;
-
-    // Never cache a stream that did not complete cleanly.
-    if (cacheKey && finishReason === 'stop' && content) {
-      await cache.set(cacheKey, { content, model: resolvedModel, usage });
-    }
-
-    const { costMicros, totalTokens } = calculateCost(resolvedModel, usage);
-    const baseline = calculateCost(requestedModel, usage);
-
-    // Fire and forget: one Redis append instead of two Mongo round trips.
-    enqueue({
-      virtualKeyId: req.virtualKey._id,
-      userId: req.virtualKey.userId,
-      requestId,
-      requestedModel,
-      resolvedModel,
-      promptTokens: usage?.prompt_tokens || 0,
-      completionTokens: usage?.completion_tokens || 0,
-      totalTokens,
-      costMicros,
-      baselineCostMicros: baseline.costMicros,
-      cacheHit: false,
-      streamCompleted: Boolean(usage),
-      latencyMs: Date.now() - startedAt,
-    });
-  } catch (err) {
-    console.error(err);
-    if (err.name === 'AbortError') return;
-
-    if (res.headersSent) {
-      res.end();
-    } else {
-      res.status(502).json({ error: 'Upstream request failed' });
+    } finally {
+      await lease?.release?.();
     }
   }
+  if (json) {
+    res.set('X-Model-Routed', routed.downgraded ? 'downgraded' : 'as-requested');
+    res.set('X-Cache', 'MISS');
+    return res.json(json);
+  }
+  res.end();
 }
 
 module.exports = { chatCompletions };

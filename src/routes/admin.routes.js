@@ -7,6 +7,69 @@ const { generateKey, hashKey } = require('../utils/keys');
 const { encrypt } = require('../utils/crypto');
 
 const router = express.Router();
+router.use('/reports', require('./dashboard').reports);
+router.use(require('./dashboard').admin);
+function policies(body) {
+  const policy = {};
+  for (const key of [
+    'allowedModels',
+    'expiresAt',
+    'tokensPerMinute',
+    'maxConcurrent',
+    'semanticCache',
+  ])
+    if (body[key] !== undefined) policy[key] = body[key];
+  const { allowedModels, expiresAt, tokensPerMinute, maxConcurrent, semanticCache } = policy;
+  if (
+    (allowedModels !== undefined &&
+      (!Array.isArray(allowedModels) ||
+        !allowedModels.every((n) => typeof n === 'string' && n.length > 0))) ||
+    [tokensPerMinute, maxConcurrent].some(
+      (n) => n !== undefined && (!Number.isSafeInteger(n) || n < 0),
+    ) ||
+    (expiresAt != null &&
+      (typeof expiresAt !== 'string' || !Number.isFinite(Date.parse(expiresAt)))) ||
+    (semanticCache !== undefined && typeof semanticCache !== 'boolean')
+  )
+    throw Object.assign(Error('Invalid policy'), { status: 400 });
+  return policy;
+}
+router.post('/keys/:id/rotate', async (req, res) => {
+  const key = generateKey();
+  const updated = await VirtualKey.findOneAndUpdate(
+    { _id: req.params.id, status: { $ne: 'revoked' } },
+    {
+      $inc: { credentialVersion: 1 },
+      $set: { keyHash: hashKey(key), keyPrefix: key.slice(0, 12) },
+    },
+  );
+  if (!updated) return res.status(404).json({ error: 'Key unavailable' });
+  res.set('Cache-Control', 'no-store').json({ key, keyId: updated.id });
+});
+router.get('/metrics', require('../middleware/metrics').metrics);
+router.get('/providers', async (req, res) => {
+  const match = { provider: { $exists: true } };
+  if (req.query.from || req.query.to) {
+    match.createdAt = {};
+    if (req.query.from) match.createdAt.$gte = new Date(req.query.from);
+    if (req.query.to) match.createdAt.$lte = new Date(req.query.to);
+  }
+  res.json(
+    await UsageLog.aggregate([
+      { $match: match },
+      {
+        $group: {
+          _id: '$provider',
+          requests: { $sum: 1 },
+          costMicros: { $sum: '$costMicros' },
+          tokens: { $sum: '$totalTokens' },
+          avgLatencyMs: { $avg: '$latencyMs' },
+        },
+      },
+    ]),
+  );
+});
+router.use('/models', require('./registry').router);
 
 /**
  * POST /admin/keys
@@ -43,46 +106,53 @@ router.post('/keys', async (req, res, next) => {
 
     // Upsert the user so onboarding a second key for an existing customer
     // does not trip the unique email index.
-    const user = await User.findOneAndUpdate(
-      { email: email.toLowerCase() },
-      { $setOnInsert: { name: name || email, email: email.toLowerCase(), role: 'member' } },
-      { new: true, upsert: true }
-    );
+    const { user, key, created } = await mongoose.connection.transaction(async (session) => {
+      const user = await User.findOneAndUpdate(
+        { email: email.toLowerCase() },
+        { $setOnInsert: { name: name || email, email: email.toLowerCase(), role: 'member' } },
+        { session, returnDocument: 'after', upsert: true },
+      );
 
-    const key = generateKey();
+      const key = generateKey();
 
-    const doc = {
-      userId: user._id,
-      name: keyName,
-      keyHash: hashKey(key),
-      keyPrefix: key.slice(0, 12),
-      budgetLimitMicros: budgetMicros,
-      period,
-      periodStart: new Date(),
-      requestsPerMinute: Number(requestsPerMinute),
-      status: 'active',
-    };
+      const doc = {
+        userId: user._id,
+        name: keyName,
+        keyHash: hashKey(key),
+        keyPrefix: key.slice(0, 12),
+        budgetLimitMicros: budgetMicros,
+        period,
+        periodStart: new Date(),
+        ...policies(req.body),
+        requestsPerMinute: Number(requestsPerMinute),
+        status: 'active',
+      };
 
-    // Bring-your-own-key is optional. Without it the customer's requests use
-    // the gateway's shared provider credential.
-    if (providerApiKey) {
-      doc.providerApiKeyEncrypted = encrypt(providerApiKey);
-      doc.providerKeyLabel = `${providerApiKey.slice(0, 6)}…${providerApiKey.slice(-4)}`;
-    }
+      // Bring-your-own-key is optional. Without it the customer's requests use
+      // the gateway's shared provider credential.
+      if (providerApiKey) {
+        doc.providerApiKeyEncrypted = encrypt(providerApiKey);
+        doc.providerKeyLabel = 'configured';
+      }
 
-    const created = await VirtualKey.create(doc);
-
-    res.status(201).json({
-      key,
-      warning: 'Store this now. It cannot be retrieved again.',
-      keyId: created._id,
-      keyPrefix: created.keyPrefix,
-      user: { id: user._id, email: user.email },
-      budgetUsd: budgetMicros / 1_000_000,
-      period,
-      requestsPerMinute: doc.requestsPerMinute,
-      billsToOwnProviderAccount: Boolean(providerApiKey),
+      const [created] = await VirtualKey.create([doc], { session });
+      return { user, key, created };
     });
+
+    res
+      .set('Cache-Control', 'no-store')
+      .status(201)
+      .json({
+        key,
+        warning: 'Store this now. It cannot be retrieved again.',
+        keyId: created._id,
+        keyPrefix: created.keyPrefix,
+        user: { id: user._id, email: user.email },
+        budgetUsd: budgetMicros / 1_000_000,
+        period,
+        requestsPerMinute: created.requestsPerMinute,
+        billsToOwnProviderAccount: Boolean(providerApiKey),
+      });
   } catch (err) {
     next(err);
   }
@@ -105,19 +175,21 @@ router.get('/keys', async (req, res, next) => {
         name: k.name,
         prefix: k.keyPrefix,
         owner: k.userId?.email || null,
+        ...policies(k),
         status: k.status,
         period: k.period,
         periodStart: k.periodStart,
         requestsPerMinute: k.requestsPerMinute,
         budgetUsd: k.budgetLimitMicros / 1_000_000,
+        reservedUsd: (k.reservedMicros || 0) / 1_000_000,
         spentUsd: (k.spentMicros || 0) / 1_000_000,
         utilisation: k.budgetLimitMicros
           ? `${(((k.spentMicros || 0) / k.budgetLimitMicros) * 100).toFixed(1)}%`
           : null,
         tokensUsed: k.tokensUsed || 0,
         lastUsedAt: k.lastUsedAt || null,
-        providerKey: k.providerKeyLabel || 'gateway shared key',
-      }))
+        providerKey: k.providerApiKeyEncrypted ? 'configured' : 'gateway shared key',
+      })),
     );
   } catch (err) {
     next(err);
@@ -135,7 +207,7 @@ router.patch('/keys/:id', async (req, res, next) => {
       return res.status(400).json({ error: 'Invalid key id' });
     }
 
-    const update = {};
+    const update = policies(req.body);
     const { budgetUsd, requestsPerMinute, status, providerApiKey } = req.body;
 
     if (budgetUsd !== undefined) {
@@ -151,15 +223,20 @@ router.patch('/keys/:id', async (req, res, next) => {
       update.status = status;
     }
     if (providerApiKey) {
+      update.$inc = { credentialVersion: 1 };
       update.providerApiKeyEncrypted = encrypt(providerApiKey);
-      update.providerKeyLabel = `${providerApiKey.slice(0, 6)}…${providerApiKey.slice(-4)}`;
+      update.providerKeyLabel = 'configured';
     }
 
     if (!Object.keys(update).length) {
       return res.status(400).json({ error: 'No updatable fields supplied' });
     }
 
-    const key = await VirtualKey.findByIdAndUpdate(req.params.id, update, { new: true });
+    const key = await VirtualKey.findOneAndUpdate(
+      { _id: req.params.id, status: { $ne: 'revoked' } },
+      update,
+      { returnDocument: 'after' },
+    );
     if (!key) return res.status(404).json({ error: 'Key not found' });
 
     res.json({ id: key._id, name: key.name, status: key.status, updated: Object.keys(update) });
@@ -182,7 +259,7 @@ router.delete('/keys/:id', async (req, res, next) => {
     const key = await VirtualKey.findByIdAndUpdate(
       req.params.id,
       { $set: { status: 'revoked' } },
-      { new: true }
+      { returnDocument: 'after' },
     );
 
     if (!key) return res.status(404).json({ error: 'Key not found' });
@@ -292,7 +369,7 @@ router.get('/timeseries', async (req, res, next) => {
         spentUsd: r.spentMicros / 1_000_000,
         baselineUsd: r.baselineMicros / 1_000_000,
         savedUsd: (r.baselineMicros - r.spentMicros) / 1_000_000,
-      }))
+      })),
     );
   } catch (err) {
     next(err);
@@ -319,7 +396,11 @@ router.get('/requests', async (req, res, next) => {
     }
 
     const [rows, total] = await Promise.all([
-      UsageLog.find(match).sort({ createdAt: -1 }).skip((page - 1) * limit).limit(limit).lean(),
+      UsageLog.find(match)
+        .sort({ createdAt: -1 })
+        .skip((page - 1) * limit)
+        .limit(limit)
+        .lean(),
       UsageLog.countDocuments(match),
     ]);
 
@@ -329,6 +410,10 @@ router.get('/requests', async (req, res, next) => {
       total,
       pages: Math.ceil(total / limit),
       rows: rows.map((r) => ({
+        gatewayRequestId: r.gatewayRequestId,
+        provider: r.provider,
+        semanticHit: r.semanticHit,
+        upstreamModel: r.upstreamModel,
         at: r.createdAt,
         requestedModel: r.requestedModel,
         resolvedModel: r.resolvedModel,
@@ -338,6 +423,7 @@ router.get('/requests', async (req, res, next) => {
         costUsd: (r.costMicros || 0) / 1_000_000,
         baselineUsd: (r.baselineCostMicros || 0) / 1_000_000,
         latencyMs: r.latencyMs,
+        estimated: Boolean(r.estimated),
         streamCompleted: r.streamCompleted,
       })),
     });

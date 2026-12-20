@@ -1,5 +1,9 @@
 # AI Cost Optimization & Governance Gateway
 
+[Phase 3 dashboard setup and verification](PHASE3.md) ? React console at http://127.0.0.1:5173
+
+See [Phase 2 backend](PHASE2.md) for the current provider, authentication, cache and management APIs. The original design and benchmark sections below are historical.
+
 A backend proxy that sits between applications and AI model providers. Applications change one line — the base URL — and keep their existing SDK. Every request then passes through authentication, budget enforcement, rate limiting, caching, and model routing, with per-request cost attribution written to MongoDB.
 
 **Node.js · Express 5 · MongoDB · Redis , Docker·**
@@ -61,7 +65,11 @@ Routing restraint also works: "Analyze the causes of inflation" consumed 1,087 t
 
 ---
 
-# Architecture
+# Phase 1 backend changes
+
+The benchmarks and design notes below describe the original baseline. See [Phase 1](PHASE1.md) for current behavior, upgrade requirements and tests. Use Node 24 and a transaction-capable MongoDB replica set.
+
+# Architecture (original baseline)
 
 ## The gateway is two things at once
 
@@ -332,11 +340,7 @@ Each of these bought something and cost something. Both sides stated.
 
 - **Only `POST /v1/chat/completions` is implemented.** Tools like Cursor and Open WebUI also call `GET /v1/models` and will refuse to configure without it.
 - **Streaming is forced.** Clients requesting a non-streamed response receive SSE anyway.
-- **Cache stampede is unhandled.**
-- **Cache keys are not tenant-scoped.**
-- **No graceful shutdown.** SIGTERM cuts in-flight streams and loses unacknowledged queue entries.
 - **`/admin/stats` scans the whole collection.** Fine at this scale; needs date bounds at production volume.
-- **No reconciliation job** for denormalised spend.
 - **No admin UI.** Endpoints only.
 - **Single provider.** Multi-provider routing would make the router meaningfully more valuable.
 
@@ -351,7 +355,7 @@ cp .env.example .env      # fill in the values
 docker compose up --build
 ```
 
-Or without Docker:
+For a local Node 24 process, configure MONGO_URI for a replica set first. Seed only a fresh database.
 
 ```bash
 npm install

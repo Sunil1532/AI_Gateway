@@ -1,4 +1,10 @@
 services:
+  dashboard:
+    build: ./frontend
+    ports:
+      - "127.0.0.1:5173:80"
+    depends_on:
+      - gateway_app
   # 1. Your AI Gateway Application
   gateway_app:
     build: .
@@ -13,14 +19,27 @@ services:
       # Matches your config.js expectation using the Docker service name 'redis'
       - REDIS_URL=redis://redis:6379
       # Points Mongoose to the MongoDB Docker container
-      - MONGO_URI=mongodb://mongodb:27017/ai_gateway
+      - MONGO_URI=mongodb://mongodb:27017/ai_gateway?replicaSet=rs0
     depends_on:
-      - mongodb
-      - redis
+      mongodb:
+        condition: service_healthy
+      redis:
+        condition: service_started
 
   # 2. MongoDB Database Container
   mongodb:
     image: mongo:latest
+    command: ["mongod", "--replSet", "rs0", "--bind_ip_all"]
+    healthcheck:
+      test:
+        - CMD
+        - mongosh
+        - --quiet
+        - --eval
+        - 'try { quit(db.hello().isWritablePrimary ? 0 : (rs.status(), 1)) } catch(e) { if(e.code === 94) rs.initiate({_id:"rs0",members:[{_id:0,host:"mongodb:27017"}]}); quit(1) }'
+      interval: 5s
+      timeout: 10s
+      retries: 20
     ports:
       - "27017:27017"
     volumes:
