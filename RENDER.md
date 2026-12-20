@@ -4,6 +4,12 @@
 
 The root render.yaml builds both npm projects on Node 24. One public web service serves React and Express. The browser uses /api on the same origin. Existing clients use /v1 directly. A private Render Key Value instance supplies REDIS_URL. Both services request the free plan in Singapore. Check plan availability and estimated charges before approving. A workspace can have only one free Key Value instance. Free web services sleep when idle and free Key Value can lose state. Use these plans for evaluation.
 
+## Existing Docker web service
+
+If you already created a Docker web service, keep it. Use the repository root as the build context and the root Dockerfile. It builds the dashboard and enables SERVE_DASHBOARD=true. Remove conflicting environment overrides. Set the health check path to /health. Keep your existing MONGO_URI and ENCRYPTION_KEY and verify ADMIN_SECRET and JWT_SECRET are configured. A manual Docker service does not inherit the Blueprint settings.
+
+Use a Render Key Value instance in the same workspace and region. Set REDIS_URL to the internal URL in the web service environment. Save and deploy the latest main commit. Check /health for redis up, then /login for the dashboard. A successful web health check alone does not verify Redis availability.
+
 ## First deployment
 
 1. Create a MongoDB Atlas replica set, preferably near the Render region. Create a database user with readWrite on ai_gateway. Copy the Drivers connection URI and include /ai_gateway before the query string. URL-encode special characters in the password. Do not use the local MongoDB URI.
